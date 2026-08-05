@@ -1,0 +1,29 @@
+# Binaries and build outputs
+/bin/
+/redborder-alarm-engine
+
+# Config files
+config.yml
+
+# RPM build artifacts
+rpmbuild/
+*.rpm
+*.tar.gz
+/packaging/rpm/SOURCES/
+/packaging/rpm/pkgs/
+
+# Build logs
+*.log
+/packaging/rpm/available_pkgs
+/packaging/rpm/installed_pkgs
+
+# Go testing coverage and test binaries
+*.test
+*.out
+cover.out
+
+# Editor and IDE files
+*.swp
+.idea/
+.vscode/
+.DS_Store

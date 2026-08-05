@@ -1,0 +1,48 @@
+# redborder-alarm-engine configuration
+
+# Redis server address for multi-node cluster heartbeats & sharding ring
+redis_url: "localhost:6379"
+
+# Redis password (leave empty if authentication is disabled)
+redis_password: ""
+
+# Rails WebUI base URL
+webui_url: "http://localhost:3000"
+
+# Apache Druid Broker URL
+druid_url: "http://localhost:8082"
+
+# Internal API authentication token matching ENV['INTERNAL_API_TOKEN'] in WebUI
+internal_api_token: "secret-token"
+
+# Interval in seconds between evaluation ticks
+poll_interval_sec: 10
+
+# Heartbeat interval in seconds for Redis cluster node registration
+heartbeat_interval_sec: 5
+
+# Maximum concurrent Goroutines per evaluation tick
+worker_limit: 50
+
+# Log verbosity level: debug, info, warn, error
+# Default: info
+log_level: "info"
+
+# Skip HTTPS TLS certificate verification (set to true for self-signed certificates)
+insecure_skip_verify: false
+
+# Unix domain socket or TCP address for IPC daemon status queries
+# Default: /run/redborder-alarm-engine/redborder-alarm-engine.sock (Unix) or tcp://127.0.0.1:9090
+ipc_socket_path: "/run/redborder-alarm-engine/redborder-alarm-engine.sock"
+
+# Ingestion stall protection to suppress bottom-limit false alarms during Druid ingestion outages
+ingestion_stall_protection: true
+
+# Threshold percentage of missing data (null) in a single cycle to trigger Druid cluster loading / restart suppression (default: 25.0%)
+missing_data_threshold_pct: 25.0
+
+# Recovery cooldown duration (in seconds) after Druid returns to healthy state before resuming normal alarm triggers (default: 180s)
+druid_recovery_cooldown_sec: 180
+
+# Query pacing delay in milliseconds between dispatching workers (default: 0 = auto-calculated spread across cycle)
+query_pacing_ms: 0

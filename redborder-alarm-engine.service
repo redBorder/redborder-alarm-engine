@@ -1,0 +1,17 @@
+[Unit]
+Description=redBorder Alarm Engine Microservice
+After=network.target redis.service
+
+[Service]
+Type=simple
+User=redborder-alarm-engine
+Group=redborder-alarm-engine
+WorkingDirectory=/etc/redborder-alarm-engine
+ExecStart=/usr/bin/redborder-alarm-engine -config /etc/redborder-alarm-engine/config.yml
+Restart=always
+RestartSec=5s
+RuntimeDirectory=redborder-alarm-engine
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
