@@ -23,6 +23,9 @@ type Alarm struct {
 	UpperMulLimit      *float64 `json:"upper_mul_limit"`
 	BottomLimitEnabled bool     `json:"bottom_limit_enabled"`
 	BottomMulLimit     *float64 `json:"bottom_mul_limit"`
+	EqualityEnabled    bool     `json:"equality_enabled"`
+	EqualityOperator   string   `json:"equality_operator"`
+	EqualityValue      *float64 `json:"equality_value"`
 	Condition          string   `json:"condition"`
 	OutliersEnabled    bool     `json:"outliers_enabled"`
 	TreatMissingAsZero bool     `json:"treat_missing_as_zero"`
@@ -94,6 +97,17 @@ func EvaluateAlarm(ctx context.Context, alarm *Alarm, druid DruidQuerier, isData
 		} else {
 			whereTrigger = "bottom"
 			fired = true
+		}
+	} else if alarm.EqualityEnabled && alarm.EqualityValue != nil {
+		matches := val == *alarm.EqualityValue
+		switch alarm.EqualityOperator {
+		case "eq":
+			fired = matches
+		case "neq":
+			fired = !matches
+		}
+		if fired {
+			whereTrigger = "equality"
 		}
 	}
 

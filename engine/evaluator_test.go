@@ -103,6 +103,66 @@ func TestEvaluateAlarm_SuppressedWhenStalled(t *testing.T) {
 	}
 }
 
+func TestEvaluateAlarm_EqualityNeqFired(t *testing.T) {
+	expected := 200.0
+	alarm := &Alarm{
+		ID:               6,
+		TimeWindow:       300,
+		EqualityEnabled:  true,
+		EqualityOperator: "neq",
+		EqualityValue:    &expected,
+	}
+
+	druid := &mockDruidQuerier{val: 500.0, found: true, err: nil}
+	res := EvaluateAlarm(context.Background(), alarm, druid, true)
+
+	if !res.Fired {
+		t.Errorf("Expected alarm to fire when value != equality_value, got fired=false")
+	}
+	if res.Where != "equality" {
+		t.Errorf("Expected where=equality, got %s", res.Where)
+	}
+}
+
+func TestEvaluateAlarm_EqualityNeqNotFired(t *testing.T) {
+	expected := 200.0
+	alarm := &Alarm{
+		ID:               7,
+		TimeWindow:       300,
+		EqualityEnabled:  true,
+		EqualityOperator: "neq",
+		EqualityValue:    &expected,
+	}
+
+	druid := &mockDruidQuerier{val: 200.0, found: true, err: nil}
+	res := EvaluateAlarm(context.Background(), alarm, druid, true)
+
+	if res.Fired {
+		t.Errorf("Expected alarm not to fire when value == equality_value, got fired=true")
+	}
+}
+
+func TestEvaluateAlarm_EqualityEqFired(t *testing.T) {
+	expected := 500.0
+	alarm := &Alarm{
+		ID:               8,
+		TimeWindow:       300,
+		EqualityEnabled:  true,
+		EqualityOperator: "eq",
+		EqualityValue:    &expected,
+	}
+
+	druid := &mockDruidQuerier{val: 500.0, found: true, err: nil}
+	res := EvaluateAlarm(context.Background(), alarm, druid, true)
+
+	if !res.Fired {
+		t.Errorf("Expected alarm to fire when value == equality_value with eq operator, got fired=false")
+	}
+	if res.Where != "equality" {
+		t.Errorf("Expected where=equality, got %s", res.Where)
+	}
+}
+
 func TestEvaluateAlarm_DruidError(t *testing.T) {
 	alarm := &Alarm{ID: 4, TimeWindow: 300}
 	druid := &mockDruidQuerier{err: errors.New("druid timeout")}
