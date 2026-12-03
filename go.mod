@@ -1,6 +1,6 @@
 module redborder-alarm-engine
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/go-redis/redis/v8 v8.11.5
@@ -10,6 +10,6 @@ require (
 require (
 	github.com/cespare/xxhash/v2 v2.1.2 // indirect
 	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
-	golang.org/x/net v0.58.0 // indirect
-	golang.org/x/sys v0.47.0 // indirect
+	golang.org/x/net v0.62.0 // indirect
+	golang.org/x/sys v0.49.0 // indirect
 )

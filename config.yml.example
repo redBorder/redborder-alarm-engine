@@ -1,7 +1,16 @@
 # redborder-alarm-engine configuration
 
-# Redis server address for multi-node cluster heartbeats & sharding ring
-redis_url: "localhost:6379"
+# Redis Sentinel endpoints for HA master discovery (preferred for clustered deployments)
+redis_sentinel_addrs: ["redis.service:26380"]
+
+# Redis Sentinel monitored master name (default: mymaster)
+redis_sentinel_master: "mymaster"
+
+# Redis Sentinel password (leave empty if Sentinel authentication is disabled)
+redis_sentinel_password: ""
+
+# Redis server address for standalone fallback or legacy single-node deployments
+redis_url: "redis.service:26379"
 
 # Redis password (leave empty if authentication is disabled)
 redis_password: ""

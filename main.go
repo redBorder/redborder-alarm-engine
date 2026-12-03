@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
 	"os"
 	"os/signal"
 	"sort"
@@ -68,47 +67,35 @@ func main() {
 		logger.Info("[IPC] Status socket server listening on %s", socketPath)
 	}
 
-	var redisOpts *redis.Options
-	if strings.HasPrefix(cfg.RedisURL, "redis://") || strings.HasPrefix(cfg.RedisURL, "rediss://") {
-		opts, err := redis.ParseURL(cfg.RedisURL)
-		if err != nil {
-			logger.Error("[Redis Error] Invalid REDIS_URL format: %v", err)
-			log.Fatalf("[Redis Error] Invalid REDIS_URL format: %v", err)
-		}
-		redisOpts = opts
-		if redisOpts.Password == "" && cfg.RedisPassword != "" {
-			redisOpts.Password = cfg.RedisPassword
-		}
-	} else {
-		redisOpts = &redis.Options{
-			Addr:     cfg.RedisURL,
-			Password: cfg.RedisPassword,
-		}
+	redisCfg := cluster.RedisConnectConfig{
+		URL:              cfg.RedisURL,
+		Password:         cfg.RedisPassword,
+		SentinelAddrs:    cfg.RedisSentinelAddrs,
+		SentinelMaster:   cfg.RedisSentinelMaster,
+		SentinelPassword: cfg.RedisSentinelPassword,
 	}
 
-	if redisOpts.DialTimeout == 0 {
-		redisOpts.DialTimeout = 5 * time.Second
-	}
-	if redisOpts.ReadTimeout == 0 {
-		redisOpts.ReadTimeout = 3 * time.Second
-	}
-	if redisOpts.WriteTimeout == 0 {
-		redisOpts.WriteTimeout = 3 * time.Second
+	var rdb *redis.Client
+	if client, err := cluster.ConnectRedis(context.Background(), redisCfg); err != nil {
+		logger.Error("[Redis Error] Failed to connect to Redis after retries: %v; continuing in standalone single-node mode", err)
+	} else {
+		rdb = client
+		defer rdb.Close()
 	}
 
 	nodeID := cfg.NodeID
 	if nodeID == "" {
 		nodeID = hostname
 	}
-	rdb := redis.NewClient(redisOpts)
 	ring := cluster.NewNodeRing(rdb, nodeID)
 	ring.StartHeartbeat(cfg.HeartbeatInterval)
 
 	webuiClient := client.NewWebUIClient(cfg.WebUIURL, cfg.InternalAPIToken, cfg.InsecureSkipVerify)
 	druidClient := druid.NewClient(cfg.DruidURL, cfg.InsecureSkipVerify, cfg.Verbose)
 
+	redisTarget := formatSafeRedisTarget(cfg, rdb != nil)
 	logger.Info("[Engine] Starting redBorder Alarm Engine v%s (Node: %s | Redis: %s | WebUI: %s | Druid: %s | PollInterval: %ds | Workers: %d | LogLevel: %s)",
-		Version, ring.NodeID(), redisOpts.Addr, cfg.WebUIURL, cfg.DruidURL, cfg.PollIntervalSec, cfg.WorkerLimit, logger.String(logger.GetLevel()))
+		Version, ring.NodeID(), redisTarget, cfg.WebUIURL, cfg.DruidURL, cfg.PollIntervalSec, cfg.WorkerLimit, logger.String(logger.GetLevel()))
 
 	ipc.SetWorkerLimit(cfg.WorkerLimit)
 
@@ -352,6 +339,32 @@ func processCycle(webui *client.WebUIClient, druidClient *druid.Client, ring *cl
 
 	logger.Info("[Engine] Completed evaluation cycle in %v (Evaluated %d alarms | Last cycle: %s)",
 		cycleDuration.Truncate(time.Millisecond), len(myAlarms), lastCycleStr)
+}
+
+func formatSafeRedisTarget(cfg Config, connected bool) string {
+	var target string
+	if len(cfg.RedisSentinelAddrs) > 0 {
+		safe := make([]string, 0, len(cfg.RedisSentinelAddrs))
+		for _, addr := range cfg.RedisSentinelAddrs {
+			if norm := cluster.NormalizeRedisAddr(addr); norm != "" {
+				safe = append(safe, norm)
+			}
+		}
+		master := cfg.RedisSentinelMaster
+		if master == "" {
+			master = "mymaster"
+		}
+		target = fmt.Sprintf("sentinel[%s]/%s", strings.Join(safe, ","), master)
+	} else {
+		target = cluster.NormalizeRedisAddr(cfg.RedisURL)
+		if target == "" {
+			target = "none"
+		}
+	}
+	if !connected {
+		return target + " (standalone fallback)"
+	}
+	return target
 }
 
 func logFloat(f float64) string {
