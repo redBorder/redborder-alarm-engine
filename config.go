@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -14,8 +15,11 @@ import (
 )
 
 type Config struct {
-	RedisURL             string        `json:"redis_url" yaml:"redis_url"`
-	RedisPassword        string        `json:"redis_password" yaml:"redis_password"`
+	RedisURL              string        `json:"redis_url" yaml:"redis_url"`
+	RedisPassword         string        `json:"redis_password" yaml:"redis_password"`
+	RedisSentinelAddrs    []string      `json:"redis_sentinel_addrs" yaml:"redis_sentinel_addrs"`
+	RedisSentinelMaster   string        `json:"redis_sentinel_master" yaml:"redis_sentinel_master"`
+	RedisSentinelPassword string        `json:"redis_sentinel_password" yaml:"redis_sentinel_password"`
 	WebUIURL             string        `json:"webui_url" yaml:"webui_url"`
 	DruidURL             string        `json:"druid_url" yaml:"druid_url"`
 	InternalAPIToken     string        `json:"internal_api_token" yaml:"internal_api_token"`
@@ -64,7 +68,7 @@ func LoadConfig() Config {
 
 	// 1. Hardcoded defaults
 	cfg := Config{
-		RedisURL:                  "localhost:6379",
+		RedisURL:                  "",
 		RedisPassword:             "",
 		WebUIURL:                  "http://localhost:3000",
 		DruidURL:                  "http://localhost:8082",
@@ -107,12 +111,7 @@ func LoadConfig() Config {
 	}
 
 	// 3. Environment variables override
-	if val := os.Getenv("REDIS_URL"); val != "" {
-		cfg.RedisURL = val
-	}
-	if val := os.Getenv("REDIS_PASSWORD"); val != "" {
-		cfg.RedisPassword = val
-	}
+	applyRedisEnvAndDefaults(&cfg)
 	if val := os.Getenv("WEBUI_URL"); val != "" {
 		cfg.WebUIURL = val
 	}
@@ -168,6 +167,46 @@ func LoadConfig() Config {
 	return cfg
 }
 
+func applyRedisEnvAndDefaults(cfg *Config) {
+	if val := os.Getenv("REDIS_URL"); val != "" {
+		cfg.RedisURL = val
+	}
+	if val := os.Getenv("REDIS_PASSWORD"); val != "" {
+		cfg.RedisPassword = val
+	}
+	if val, ok := os.LookupEnv("REDIS_SENTINEL_ADDRS"); ok {
+		if strings.TrimSpace(val) == "" {
+			cfg.RedisSentinelAddrs = nil
+		} else {
+			cfg.RedisSentinelAddrs = strings.Split(val, ",")
+		}
+	}
+	if val := os.Getenv("REDIS_SENTINEL_MASTER"); val != "" {
+		cfg.RedisSentinelMaster = val
+	}
+	if val := os.Getenv("REDIS_SENTINEL_PASSWORD"); val != "" {
+		cfg.RedisSentinelPassword = val
+	}
+
+	cfg.RedisURL = strings.TrimSpace(cfg.RedisURL)
+	cfg.RedisSentinelMaster = strings.TrimSpace(cfg.RedisSentinelMaster)
+
+	var cleaned []string
+	for _, addr := range cfg.RedisSentinelAddrs {
+		if trimmed := strings.TrimSpace(addr); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	cfg.RedisSentinelAddrs = cleaned
+
+	if len(cfg.RedisSentinelAddrs) > 0 && cfg.RedisSentinelMaster == "" {
+		cfg.RedisSentinelMaster = "mymaster"
+	}
+	if cfg.RedisURL == "" && len(cfg.RedisSentinelAddrs) == 0 {
+		cfg.RedisURL = "localhost:6379"
+	}
+}
+
 func loadConfigFile(path string, cfg *Config) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -210,6 +249,9 @@ func PrintHelp() {
 	fmt.Println("  CONFIG_FILE                Path to config file")
 	fmt.Println("  REDIS_URL                  Redis address or URL (default: localhost:6379)")
 	fmt.Println("  REDIS_PASSWORD             Redis password (default: empty)")
+	fmt.Println("  REDIS_SENTINEL_ADDRS       Comma-separated Redis Sentinel host:port list")
+	fmt.Println("  REDIS_SENTINEL_MASTER      Redis Sentinel master set name (default: mymaster)")
+	fmt.Println("  REDIS_SENTINEL_PASSWORD    Redis Sentinel password (default: empty)")
 	fmt.Println("  WEBUI_URL                  WebUI base URL (default: http://localhost:3000)")
 	fmt.Println("  DRUID_URL                  Druid Broker URL (default: http://localhost:8082)")
 	fmt.Println("  INTERNAL_API_TOKEN         Token for X-Internal-Token header (default: secret-token)")

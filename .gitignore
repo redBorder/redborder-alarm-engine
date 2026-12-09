@@ -27,3 +27,6 @@ cover.out
 .idea/
 .vscode/
 .DS_Store
+
+#sbom
+*.spdx.json
