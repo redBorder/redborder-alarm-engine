@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -76,8 +77,14 @@ func main() {
 	}
 
 	var rdb *redis.Client
+	var redisConnectErr error
 	if client, err := cluster.ConnectRedis(context.Background(), redisCfg); err != nil {
-		logger.Error("[Redis Error] Failed to connect to Redis after retries: %v; continuing in standalone single-node mode", err)
+		redisConnectErr = err
+		if errors.Is(err, cluster.ErrClusteredRequiresSentinel) {
+			logger.Error("[Redis Error] Clustered Redis requires Sentinel (%v); pausing evaluation while retrying Sentinel in background", err)
+		} else {
+			logger.Error("[Redis Error] Failed to connect to Redis after retries: %v; continuing in standalone single-node mode while retrying in background", err)
+		}
 	} else {
 		rdb = client
 		defer rdb.Close()
@@ -88,12 +95,13 @@ func main() {
 		nodeID = hostname
 	}
 	ring := cluster.NewNodeRing(rdb, nodeID)
+	ring.ConfigureReconnect(redisCfg, redisConnectErr)
 	ring.StartHeartbeat(cfg.HeartbeatInterval)
 
 	webuiClient := client.NewWebUIClient(cfg.WebUIURL, cfg.InternalAPIToken, cfg.InsecureSkipVerify)
 	druidClient := druid.NewClient(cfg.DruidURL, cfg.InsecureSkipVerify, cfg.Verbose)
 
-	redisTarget := formatSafeRedisTarget(cfg, rdb != nil)
+	redisTarget := formatSafeRedisTarget(cfg, ring.Mode())
 	logger.Info("[Engine] Starting redBorder Alarm Engine v%s (Node: %s | Redis: %s | WebUI: %s | Druid: %s | PollInterval: %ds | Workers: %d | LogLevel: %s)",
 		Version, ring.NodeID(), redisTarget, cfg.WebUIURL, cfg.DruidURL, cfg.PollIntervalSec, cfg.WorkerLimit, logger.String(logger.GetLevel()))
 
@@ -145,7 +153,12 @@ func processCycle(webui *client.WebUIClient, druidClient *druid.Client, ring *cl
 
 	myIndex, totalNodes, err := ring.GetClusterState()
 	if err != nil {
-		logger.Error("[Cluster] Error getting cluster state: %v", err)
+		if errors.Is(err, cluster.ErrClusteredRequiresSentinel) {
+			ipc.SetClusterInfo(ring.NodeID(), 0)
+			logger.Warn("[Cluster] Skipping evaluation cycle: waiting for Redis Sentinel reconnection (%v)", err)
+		} else {
+			logger.Error("[Cluster] Error getting cluster state: %v", err)
+		}
 		return
 	}
 
@@ -341,7 +354,7 @@ func processCycle(webui *client.WebUIClient, druidClient *druid.Client, ring *cl
 		cycleDuration.Truncate(time.Millisecond), len(myAlarms), lastCycleStr)
 }
 
-func formatSafeRedisTarget(cfg Config, connected bool) string {
+func formatSafeRedisTarget(cfg Config, mode cluster.ClusterMode) string {
 	var target string
 	if len(cfg.RedisSentinelAddrs) > 0 {
 		safe := make([]string, 0, len(cfg.RedisSentinelAddrs))
@@ -361,10 +374,14 @@ func formatSafeRedisTarget(cfg Config, connected bool) string {
 			target = "none"
 		}
 	}
-	if !connected {
+	switch mode {
+	case cluster.ModePausedClustered:
+		return target + " (paused: waiting for Sentinel)"
+	case cluster.ModeSingleNode:
 		return target + " (standalone fallback)"
+	default:
+		return target
 	}
-	return target
 }
 
 func logFloat(f float64) string {

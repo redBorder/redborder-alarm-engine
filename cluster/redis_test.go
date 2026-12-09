@@ -926,6 +926,9 @@ func TestConnectRedis_ClusterSafetyGuardRejectsNonStandaloneFallback(t *testing.
 			_ = rdb.Close()
 			t.Fatalf("expected slave fallback to be rejected, but succeeded")
 		}
+		if !errors.Is(err, ErrClusteredRequiresSentinel) {
+			t.Errorf("expected ErrClusteredRequiresSentinel, got: %v", err)
+		}
 	})
 
 	t.Run("rejects clustered master with replicas fallback", func(t *testing.T) {
@@ -943,6 +946,45 @@ func TestConnectRedis_ClusterSafetyGuardRejectsNonStandaloneFallback(t *testing.
 		if err == nil {
 			_ = rdb.Close()
 			t.Fatalf("expected master-with-replicas fallback to be rejected, but succeeded")
+		}
+		if !errors.Is(err, ErrClusteredRequiresSentinel) {
+			t.Errorf("expected ErrClusteredRequiresSentinel, got: %v", err)
+		}
+	})
+
+	t.Run("sentinel-only config without redis_url returns ErrClusteredRequiresSentinel", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		rdb, err := ConnectRedisOnce(ctx, RedisConnectConfig{
+			SentinelAddrs:  []string{deadSentinel},
+			SentinelMaster: "mymaster",
+		})
+		if err == nil {
+			_ = rdb.Close()
+			t.Fatalf("expected sentinel-only failure, but succeeded")
+		}
+		if !errors.Is(err, ErrClusteredRequiresSentinel) {
+			t.Errorf("expected ErrClusteredRequiresSentinel for sentinel-only config, got: %v", err)
+		}
+	})
+
+	t.Run("both sentinel and redis_url unreachable does not return ErrClusteredRequiresSentinel", func(t *testing.T) {
+		deadRedis := closedLocalAddr(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		rdb, err := ConnectRedisOnce(ctx, RedisConnectConfig{
+			URL:            deadRedis,
+			SentinelAddrs:  []string{deadSentinel},
+			SentinelMaster: "mymaster",
+		})
+		if err == nil {
+			_ = rdb.Close()
+			t.Fatalf("expected error when both sentinel and redis_url are unreachable, but succeeded")
+		}
+		if errors.Is(err, ErrClusteredRequiresSentinel) {
+			t.Errorf("unexpected ErrClusteredRequiresSentinel when Redis is unreachable: %v", err)
 		}
 	})
 }

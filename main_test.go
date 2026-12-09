@@ -1,9 +1,17 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"redborder-alarm-engine/client"
+	"redborder-alarm-engine/cluster"
+	"redborder-alarm-engine/druid"
 	"redborder-alarm-engine/engine"
+	"redborder-alarm-engine/ipc"
 )
 
 func TestFilterAlarmsForNode(t *testing.T) {
@@ -30,5 +38,65 @@ func TestFilterAlarmsForNode(t *testing.T) {
 	// Verify total assigned alarms equals total input alarms
 	if len(node0Alarms)+len(node1Alarms) != len(alarms) {
 		t.Errorf("Expected total assigned alarms to be %d, got %d", len(alarms), len(node0Alarms)+len(node1Alarms))
+	}
+}
+
+func TestFormatSafeRedisTarget(t *testing.T) {
+	cfg := Config{
+		RedisSentinelAddrs:  []string{"redis://:secretpass@sentinel-1:26380"},
+		RedisSentinelMaster: "mymaster",
+	}
+
+	if got := formatSafeRedisTarget(cfg, cluster.ModeConnected); got != "sentinel[sentinel-1:26380]/mymaster" {
+		t.Errorf("ModeConnected = %q, want %q", got, "sentinel[sentinel-1:26380]/mymaster")
+	}
+	if got := formatSafeRedisTarget(cfg, cluster.ModeSingleNode); got != "sentinel[sentinel-1:26380]/mymaster (standalone fallback)" {
+		t.Errorf("ModeSingleNode = %q, want standalone fallback suffix", got)
+	}
+	if got := formatSafeRedisTarget(cfg, cluster.ModePausedClustered); got != "sentinel[sentinel-1:26380]/mymaster (paused: waiting for Sentinel)" {
+		t.Errorf("ModePausedClustered = %q, want paused suffix", got)
+	}
+	if strings.Contains(formatSafeRedisTarget(cfg, cluster.ModePausedClustered), "secretpass") {
+		t.Errorf("formatSafeRedisTarget leaked password")
+	}
+}
+
+func TestProcessCycle_PausedClusteredSkipsEvaluationAndSetsClusterNodesZero(t *testing.T) {
+	var webuiCalls int32
+	webuiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&webuiCalls, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer webuiSrv.Close()
+
+	var druidCalls int32
+	druidSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&druidCalls, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer druidSrv.Close()
+
+	ring := cluster.NewNodeRing(nil, "paused-node")
+	ring.ConfigureReconnect(cluster.RedisConnectConfig{
+		SentinelAddrs:  []string{"127.0.0.1:26380"},
+		SentinelMaster: "mymaster",
+	}, cluster.ErrClusteredRequiresSentinel)
+
+	ipc.SetClusterInfo("paused-node", 3)
+
+	webuiClient := client.NewWebUIClient(webuiSrv.URL, "tok", false)
+	druidClient := druid.NewClient(druidSrv.URL, false, false)
+
+	processCycle(webuiClient, druidClient, ring, Config{WorkerLimit: 4})
+
+	if got := atomic.LoadInt32(&webuiCalls); got != 0 {
+		t.Fatalf("expected 0 WebUI calls while paused, got %d", got)
+	}
+	if got := atomic.LoadInt32(&druidCalls); got != 0 {
+		t.Fatalf("expected 0 Druid calls while paused, got %d", got)
+	}
+	stats := ipc.GetStats("test")
+	if stats.ClusterNodes != 0 {
+		t.Fatalf("expected IPC ClusterNodes == 0 while paused, got %d", stats.ClusterNodes)
 	}
 }

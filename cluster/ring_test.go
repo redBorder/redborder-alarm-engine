@@ -1,6 +1,9 @@
 package cluster
 
 import (
+	"context"
+	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -220,5 +223,380 @@ func TestNodeRing_LifecycleSafety(t *testing.T) {
 			t.Fatalf("Stop() took %v while SET was stalled, want <200ms", elapsed)
 		}
 	})
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %v waiting for: %s", timeout, desc)
+}
+
+func TestNodeRing_ReconnectAfterSentinelRecovery_3NodeCluster(t *testing.T) {
+	master := newMockRESPServer(t, false)
+	master.SetMasterRole(2)
+	master.SetKV("redborder:alarm_engine:node:node-1:heartbeat", "alive")
+	master.SetKV("redborder:alarm_engine:node:node-2:heartbeat", "alive")
+
+	localReplica := newMockRESPServer(t, false)
+	localReplica.SetSlaveRole(master.host, master.port)
+
+	sentinel := newMockRESPServer(t, true)
+	// Initially Sentinel is down (failing all commands).
+	sentinel.SetFailAllErr("ERR sentinel down")
+
+	cfg := RedisConnectConfig{
+		URL:            localReplica.addr,
+		SentinelAddrs:  []string{sentinel.addr},
+		SentinelMaster: "mymaster",
+	}
+
+	// Simulate startup failure against failing Sentinel + clustered replica.
+	_, initErr := ConnectRedisOnce(context.Background(), cfg)
+	if !errors.Is(initErr, ErrClusteredRequiresSentinel) {
+		t.Fatalf("expected ErrClusteredRequiresSentinel at startup, got: %v", initErr)
+	}
+
+	ring := NewNodeRing(nil, "node-3")
+	ring.ConfigureReconnect(cfg, initErr)
+	ring.StartHeartbeat(30 * time.Millisecond)
+	defer ring.Stop()
+
+	// While Sentinel is down, node must be paused (not evaluating in single-node mode).
+	if ring.Mode() != ModePausedClustered {
+		t.Fatalf("Mode() = %q, want %q", ring.Mode(), ModePausedClustered)
+	}
+	if ring.Client() != nil {
+		t.Fatalf("Client() = non-nil while disconnected")
+	}
+	_, total, err := ring.GetClusterState()
+	if !errors.Is(err, ErrClusteredRequiresSentinel) {
+		t.Fatalf("GetClusterState() err = %v, want ErrClusteredRequiresSentinel", err)
+	}
+	if total != 0 {
+		t.Fatalf("GetClusterState() total = %d, want 0 while paused", total)
+	}
+
+	// Bring Sentinel back online pointing to the 3-node cluster master.
+	sentinel.SetSentinelMaster("mymaster", master.host, master.port)
+	sentinel.SetFailAllErr("")
+
+	waitForCondition(t, 3*time.Second, "ring reconnects to Sentinel and rejoins 3-node cluster", func() bool {
+		return ring.Mode() == ModeConnected
+	})
+
+	if ring.Client() == nil {
+		t.Fatalf("Client() is nil after reconnection")
+	}
+
+	myKey := "redborder:alarm_engine:node:node-3:heartbeat"
+	waitForCondition(t, 1*time.Second, "node-3 heartbeat written to master", func() bool {
+		v, ok := master.GetKV(myKey)
+		return ok && v == "alive"
+	})
+
+	myIdx, total, err := ring.GetClusterState()
+	if err != nil {
+		t.Fatalf("GetClusterState() after recovery failed: %v", err)
+	}
+	if myIdx != 2 || total != 3 {
+		t.Fatalf("GetClusterState() after recovery = (%d, %d), want (2, 3)", myIdx, total)
+	}
+
+	// Stop must remove heartbeat key and cleanly close and clear the internally created client.
+	reconnectedClient := ring.Client()
+	ring.Stop()
+	if _, ok := master.GetKV(myKey); ok {
+		t.Fatalf("expected heartbeat key %q to be deleted on Stop()", myKey)
+	}
+	if ring.Client() != nil {
+		t.Fatalf("expected Client() to be nil after Stop() closed owned client")
+	}
+	if err := reconnectedClient.Ping(context.Background()).Err(); !errors.Is(err, redis.ErrClosed) {
+		t.Fatalf("expected owned client to be closed on Stop(), got err: %v", err)
+	}
+}
+
+func TestNodeRing_SingleNodeFallbackReconnectsWhenRedisRecovers(t *testing.T) {
+	standalone := newMockRESPServer(t, false)
+	standalone.SetMasterRole(0)
+	standalone.SetFailAllErr("ERR redis restarting")
+
+	deadSentinel := closedLocalAddr(t)
+	cfg := RedisConnectConfig{
+		URL:            standalone.addr,
+		SentinelAddrs:  []string{deadSentinel},
+		SentinelMaster: "mymaster",
+	}
+
+	_, initErr := ConnectRedisOnce(context.Background(), cfg)
+	if initErr == nil {
+		t.Fatalf("expected initial connection failure")
+	}
+	if errors.Is(initErr, ErrClusteredRequiresSentinel) {
+		t.Fatalf("expected non-clustered error when Redis is unreachable, got: %v", initErr)
+	}
+
+	ring := NewNodeRing(nil, "solo-node")
+	ring.ConfigureReconnect(cfg, initErr)
+	ring.StartHeartbeat(30 * time.Millisecond)
+	defer ring.Stop()
+
+	// Real single-node with Redis down must continue evaluating in single-node mode.
+	if ring.Mode() != ModeSingleNode {
+		t.Fatalf("Mode() = %q, want %q", ring.Mode(), ModeSingleNode)
+	}
+	idx, total, err := ring.GetClusterState()
+	if err != nil || idx != 0 || total != 1 {
+		t.Fatalf("GetClusterState() while Redis down = (%d, %d, %v), want (0, 1, nil)", idx, total, err)
+	}
+
+	// Bring standalone Redis back online (0 replicas => verified single-node master).
+	standalone.SetFailAllErr("")
+
+	waitForCondition(t, 3*time.Second, "ring reconnects to standalone Redis", func() bool {
+		return ring.Mode() == ModeConnected
+	})
+
+	myKey := "redborder:alarm_engine:node:solo-node:heartbeat"
+	waitForCondition(t, 1*time.Second, "solo-node heartbeat written", func() bool {
+		v, ok := standalone.GetKV(myKey)
+		return ok && v == "alive"
+	})
+}
+
+func TestNodeRing_SingleNodeTransitionsToStickyPausedClusteredThenRecovers(t *testing.T) {
+	master := newMockRESPServer(t, false)
+	master.SetMasterRole(2)
+	master.SetKV("redborder:alarm_engine:node:node-1:heartbeat", "alive")
+
+	localReplica := newMockRESPServer(t, false)
+	localReplica.SetSlaveRole(master.host, master.port)
+	// Initially BOTH Sentinel and local Redis are down.
+	localReplica.SetFailAllErr("ERR local redis down")
+
+	sentinel := newMockRESPServer(t, true)
+	sentinel.SetFailAllErr("ERR sentinel down")
+
+	cfg := RedisConnectConfig{
+		URL:            localReplica.addr,
+		SentinelAddrs:  []string{sentinel.addr},
+		SentinelMaster: "mymaster",
+	}
+
+	_, initErr := ConnectRedisOnce(context.Background(), cfg)
+	if initErr == nil || errors.Is(initErr, ErrClusteredRequiresSentinel) {
+		t.Fatalf("expected generic unreachable error when both are down, got: %v", initErr)
+	}
+
+	ring := NewNodeRing(nil, "node-2")
+	ring.ConfigureReconnect(cfg, initErr)
+	ring.StartHeartbeat(30 * time.Millisecond)
+	defer ring.Stop()
+
+	// Starts in single-node mode because neither Sentinel nor Redis answered.
+	if ring.Mode() != ModeSingleNode {
+		t.Fatalf("initial Mode() = %q, want %q", ring.Mode(), ModeSingleNode)
+	}
+
+	// Local Redis comes up first as a replica -> ring must detect clustered topology and pause!
+	localReplica.SetFailAllErr("")
+	waitForCondition(t, 3*time.Second, "ring transitions to ModePausedClustered", func() bool {
+		return ring.Mode() == ModePausedClustered
+	})
+
+	// Local Redis bounces again (unreachable) -> pause must remain STICKY (never revert to ModeSingleNode).
+	localReplica.SetFailAllErr("ERR local redis bounced")
+	time.Sleep(150 * time.Millisecond)
+	if ring.Mode() != ModePausedClustered {
+		t.Fatalf("Mode() reverted to %q after Redis bounce; pause must be sticky", ring.Mode())
+	}
+
+	// Sentinel comes back online -> ring reconnects and joins the cluster!
+	sentinel.SetSentinelMaster("mymaster", master.host, master.port)
+	sentinel.SetFailAllErr("")
+	waitForCondition(t, 3*time.Second, "ring transitions from sticky pause to ModeConnected", func() bool {
+		return ring.Mode() == ModeConnected
+	})
+
+	myIdx, total, err := ring.GetClusterState()
+	if err != nil {
+		t.Fatalf("GetClusterState() after recovery failed: %v", err)
+	}
+	if myIdx != 1 || total != 2 {
+		t.Fatalf("GetClusterState() = (%d, %d), want (1, 2)", myIdx, total)
+	}
+}
+
+func TestNodeRing_ReadOnlyTriggersSentinelReconnect(t *testing.T) {
+	oldMaster := newMockRESPServer(t, false)
+	oldMaster.SetMasterRole(0) // Initially standalone master
+
+	newMaster := newMockRESPServer(t, false)
+	newMaster.SetMasterRole(1)
+
+	sentinel := newMockRESPServer(t, true)
+	sentinel.SetSentinelMaster("mymaster", newMaster.host, newMaster.port)
+
+	// Start connected to oldMaster via a standalone client (simulating startup standalone fallback).
+	standaloneClient := redis.NewClient(&redis.Options{Addr: oldMaster.addr, MaxRetries: -1})
+	defer standaloneClient.Close()
+
+	ring := NewNodeRing(standaloneClient, "node-ro")
+	ring.ConfigureReconnect(RedisConnectConfig{
+		URL:            oldMaster.addr,
+		SentinelAddrs:  []string{sentinel.addr},
+		SentinelMaster: "mymaster",
+	}, nil)
+	ring.StartHeartbeat(25 * time.Millisecond)
+	defer ring.Stop()
+
+	key := "redborder:alarm_engine:node:node-ro:heartbeat"
+	waitForCondition(t, 1*time.Second, "initial heartbeat on oldMaster", func() bool {
+		_, ok := oldMaster.GetKV(key)
+		return ok
+	})
+
+	// Demote oldMaster to a READONLY replica; after 3 consecutive READONLY heartbeats, ring upgrades via Sentinel.
+	oldMaster.SetSlaveRole(newMaster.host, newMaster.port)
+
+	waitForCondition(t, 3*time.Second, "heartbeat switches to newMaster via Sentinel", func() bool {
+		v, ok := newMaster.GetKV(key)
+		return ok && v == "alive"
+	})
+
+	// Caller-owned client must NOT be closed by NodeRing on swap.
+	if err := standaloneClient.Ping(context.Background()).Err(); errors.Is(err, redis.ErrClosed) {
+		t.Fatalf("NodeRing closed caller-owned client on swap")
+	}
+}
+
+func TestNodeRing_ReadOnlyWithSentinelDownEntersPausedClusteredThenRecovers(t *testing.T) {
+	oldMaster := newMockRESPServer(t, false)
+	oldMaster.SetMasterRole(0)
+
+	newMaster := newMockRESPServer(t, false)
+	newMaster.SetMasterRole(2)
+	newMaster.SetKV("redborder:alarm_engine:node:node-1:heartbeat", "alive")
+
+	sentinel := newMockRESPServer(t, true)
+	sentinel.SetFailAllErr("ERR sentinel down")
+
+	callerClient := redis.NewClient(&redis.Options{Addr: oldMaster.addr, MaxRetries: -1})
+	defer callerClient.Close()
+
+	ring := NewNodeRing(callerClient, "node-ro-pause")
+	ring.ConfigureReconnect(RedisConnectConfig{
+		URL:            oldMaster.addr,
+		SentinelAddrs:  []string{sentinel.addr},
+		SentinelMaster: "mymaster",
+	}, nil)
+	ring.StartHeartbeat(25 * time.Millisecond)
+	defer ring.Stop()
+
+	key := "redborder:alarm_engine:node:node-ro-pause:heartbeat"
+	waitForCondition(t, 1*time.Second, "initial heartbeat on oldMaster", func() bool {
+		_, ok := oldMaster.GetKV(key)
+		return ok
+	})
+
+	// Demote oldMaster to a READONLY replica while Sentinel is down.
+	oldMaster.SetSlaveRole(newMaster.host, newMaster.port)
+
+	// After 3 READONLY ticks, reconnect hits ErrClusteredRequiresSentinel and must detach into ModePausedClustered.
+	waitForCondition(t, 3*time.Second, "ring detaches demoted replica into ModePausedClustered", func() bool {
+		return ring.Mode() == ModePausedClustered
+	})
+
+	if _, total, err := ring.GetClusterState(); !errors.Is(err, ErrClusteredRequiresSentinel) || total != 0 {
+		t.Fatalf("GetClusterState() while paused after READONLY = (total=%d, err=%v), want (0, ErrClusteredRequiresSentinel)", total, err)
+	}
+	if err := callerClient.Ping(context.Background()).Err(); errors.Is(err, redis.ErrClosed) {
+		t.Fatalf("NodeRing closed caller-owned client when detaching")
+	}
+
+	// Recover Sentinel pointing to newMaster -> ring must reconnect and rejoin the cluster.
+	sentinel.SetSentinelMaster("mymaster", newMaster.host, newMaster.port)
+	sentinel.SetFailAllErr("")
+
+	waitForCondition(t, 3*time.Second, "ring reconnects to newMaster once Sentinel recovers", func() bool {
+		return ring.Mode() == ModeConnected
+	})
+
+	if v, ok := newMaster.GetKV(key); !ok || v != "alive" {
+		t.Fatalf("expected heartbeat %q already written before publishing ModeConnected, ok=%v val=%q", key, ok, v)
+	}
+}
+
+func TestNodeRing_StartHeartbeatZeroIntervalAndCallerOwnership(t *testing.T) {
+	srv := newMockRESPServer(t, false)
+	srv.SetMasterRole(0)
+
+	callerClient := redis.NewClient(&redis.Options{Addr: srv.addr})
+	defer callerClient.Close()
+
+	ring := NewNodeRing(callerClient, "node-zero-interval")
+	ring.StartHeartbeat(0) // Must not panic on non-positive interval.
+	ring.Stop()
+	ring.Stop()
+
+	// Caller-owned client must remain open after Stop().
+	if err := callerClient.Ping(context.Background()).Err(); err != nil {
+		t.Fatalf("caller-owned client should remain usable after ring.Stop(), got: %v", err)
+	}
+}
+
+func TestNodeRing_StopCancelsInFlightReconnectPromptly(t *testing.T) {
+	// Accept TCP connections and never reply so ConnectRedisOnce stalls until context cancel.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen stalled server: %v", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan struct{}, 1)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 64)
+				_, _ = c.Read(buf)
+				time.Sleep(5 * time.Second)
+			}(conn)
+		}
+	}()
+
+	ring := NewNodeRing(nil, "node-cancel-reconnect")
+	ring.ConfigureReconnect(RedisConnectConfig{
+		SentinelAddrs:  []string{ln.Addr().String()},
+		SentinelMaster: "mymaster",
+	}, ErrClusteredRequiresSentinel)
+	ring.StartHeartbeat(20 * time.Millisecond)
+
+	select {
+	case <-accepted:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for background reconnect to dial stalled sentinel")
+	}
+
+	start := time.Now()
+	ring.Stop()
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("Stop() took %v while reconnect was stalled, want <500ms", elapsed)
+	}
 }
 

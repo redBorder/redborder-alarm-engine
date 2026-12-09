@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -14,6 +15,10 @@ import (
 
 	"github.com/go-redis/redis/v8"
 )
+
+// ErrClusteredRequiresSentinel indicates that Redis is running in a clustered
+// or Sentinel-only topology and cannot safely fall back to standalone single-node mode.
+var ErrClusteredRequiresSentinel = errors.New("clustered Redis requires Sentinel")
 
 var (
 	defaultSentinelPort    = "26380"
@@ -298,6 +303,13 @@ func ConnectRedis(ctx context.Context, cfg RedisConnectConfig) (*redis.Client, e
 	return connectRedisWithRetries(ctx, cfg, defaultConnectBackoffs)
 }
 
+// ConnectRedisOnce performs a single Redis connection attempt without retry
+// backoffs. Intended for background reconnection loops that manage their own
+// backoff and cancellation.
+func ConnectRedisOnce(ctx context.Context, cfg RedisConnectConfig) (*redis.Client, error) {
+	return connectRedisOnce(ctx, cfg)
+}
+
 func connectRedisWithRetries(ctx context.Context, cfg RedisConnectConfig, backoffs []time.Duration) (*redis.Client, error) {
 	var lastErr error
 	totalAttempts := len(backoffs) + 1
@@ -352,7 +364,7 @@ func connectRedisOnce(ctx context.Context, cfg RedisConnectConfig) (*redis.Clien
 		}
 
 		if p.urlAddr == "" {
-			return nil, fmt.Errorf("sentinel connection failed (%v): %w", p.sentinelAddrs, sentinelErr)
+			return nil, fmt.Errorf("sentinel connection failed (%v): %w (%v)", p.sentinelAddrs, ErrClusteredRequiresSentinel, sentinelErr)
 		}
 
 		logger.Warn("[Redis] Sentinel discovery failed (%v): %v; checking %s for single-node fallback",
@@ -371,8 +383,8 @@ func connectRedisOnce(ctx context.Context, cfg RedisConnectConfig) (*redis.Clien
 		}
 
 		_ = fallbackClient.Close()
-		return nil, fmt.Errorf("refusing standalone fallback to %s (role=%s, replicas=%d): clustered Redis requires Sentinel (%v)",
-			p.urlAddr, fbRole.Role, fbRole.ReplicaCount, sentinelErr)
+		return nil, fmt.Errorf("refusing standalone fallback to %s (role=%s, replicas=%d): %w (%v)",
+			p.urlAddr, fbRole.Role, fbRole.ReplicaCount, ErrClusteredRequiresSentinel, sentinelErr)
 	}
 
 	// Legacy redis_url-only mode
